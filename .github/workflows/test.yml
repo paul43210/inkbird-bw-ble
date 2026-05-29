@@ -1,0 +1,51 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-auth-vectors:
+    name: Python auth — 17 vector regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run auth.py self-test
+        run: python3 auth/python/auth.py
+
+  cpp-auth-vectors:
+    name: C++ auth — 17 vector regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile standalone tester
+        run: g++ -std=c++17 -O2 -DINKBIRD_AUTH_TEST auth/cpp/test_auth.cpp -o test_auth
+      - name: Run vectors
+        run: ./test_auth
+
+  yaml-lint:
+    name: YAML syntax sanity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyYAML
+        run: pip install pyyaml
+      - name: Parse all YAML files
+        run: |
+          set -e
+          # Skip the ESPHome YAML because it uses !secret / !lambda / ${substitutions}
+          # which aren't valid pure YAML. The other YAML in this repo is workflow files,
+          # which GitHub already validates. This step exists so adding new pure-YAML
+          # files later (HA examples, blueprints, etc.) will get a syntax check.
+          for f in $(find . -name '*.yaml' -o -name '*.yml' | grep -v esphome/ble-bridge.yaml); do
+            echo "Checking $f"
+            python3 -c "import yaml; yaml.safe_load(open('$f'))"
+          done

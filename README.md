@@ -1,5 +1,7 @@
 # Inkbird INT-12-BW / INT-14-BW BLE — protocol spec, auth library, and ESPHome bridge
 
+[![tests](https://github.com/paul43210/inkbird-bw-ble/actions/workflows/test.yml/badge.svg)](https://github.com/paul43210/inkbird-bw-ble/actions/workflows/test.yml)
+
 This repo documents the BLE protocol of the Inkbird **INT-12-BW** and **INT-14-BW** dual-probe meat thermometers, including the auth handshake required to talk to them, and provides a fully working **ESPHome** bridge that exposes every probe, target, setting, and battery reading to Home Assistant — without going through the official Inkbird cloud.
 
 The protocol was reverse-engineered from BLE captures plus decompilation of the official Inkbird Android app, so the same primitives almost certainly work for the broader **INT / IBT / Bbq** family that shares the `Idt34Helper` auth routine.
