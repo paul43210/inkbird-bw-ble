@@ -1,0 +1,25 @@
+# ESPHome local artifacts
+secrets.yaml
+.esphome/
+build/
+*.bin
+*.elf
+*.map
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# C++ build
+auth/cpp/test_auth
+auth/cpp/*.o
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*~

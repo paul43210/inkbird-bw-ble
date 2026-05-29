@@ -1,0 +1,750 @@
+# Inkbird INT-12-BW / INT-14-BW BLE bridge for Home Assistant
+# ==========================================================
+# This file lives in /config/esphome/ alongside inkbird_auth.h.
+#
+# Before flashing, edit `secrets.yaml` (or the `substitutions:` block below)
+# with values from your environment:
+#   * inkbird_mac : the BLE MAC address of YOUR Inkbird base station
+#     (find it in the official Inkbird app, or via a BLE scanner — it's the
+#     advertising device labelled "Int12bw" / "Int14bw" / similar)
+#   * wifi_ssid, wifi_password : your home Wi-Fi credentials
+#   * api_encryption_key, ota_password : generate with `esphome wizard` or
+#     reuse from another ESPHome device
+#
+# Hardware: tested on Seeed XIAO ESP32-C6. Other ESP32 variants with
+# BLE 5.x should also work (esp32-c3, esp32-s3, plain esp32). Adjust the
+# `esp32.board` field accordingly.
+#
+# Project: https://github.com/paul43210/inkbird-bw-ble
+# License: MIT
+# Authors: Paul Faure + Claude (Anthropic)
+
+substitutions:
+  inkbird_mac: "AA:BB:CC:DD:EE:FF"     # <-- REPLACE with your base's BLE MAC
+  device_name: "ble-bridge"
+  friendly_name: "BLE Bridge"
+
+  # Spec UUIDs — do not edit
+  svc_ff00:    '0000ff00-0000-1000-8000-00805f9b34fb'
+  chr_ff01:    '0000ff01-0000-1000-8000-00805f9b34fb'
+  chr_ff02:    '0000ff02-0000-1000-8000-00805f9b34fb'
+  chr_ff03:    '0000ff03-0000-1000-8000-00805f9b34fb'
+  chr_ff04:    '0000ff04-0000-1000-8000-00805f9b34fb'
+  chr_ff05:    '0000ff05-0000-1000-8000-00805f9b34fb'
+  chr_ff06:    '0000ff06-0000-1000-8000-00805f9b34fb'
+  chr_battery: '00002a19-0000-1000-8000-00805f9b34fb'
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  includes:
+    - inkbird_auth.h
+  devices:
+    - id: meat_thermo_dev
+      name: "Meat Thermometer"
+
+esp32:
+  board: esp32-c6-devkitc-1   # change to your ESP32 variant if needed
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  logs:
+    inkbird: DEBUG
+    esp32_ble_tracker: INFO
+    ble_sensor: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly_name} Fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+# SNTP is required — auth response embeds the phone's wall-clock time, and
+# we use the same on the ESP32.
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: America/Toronto    # change to your timezone
+    servers:
+      - 0.pool.ntp.org
+      - time.cloudflare.com
+      - pool.ntp.org
+
+# Aggressive scan duty cycle (~94%) so we catch the base's advertisement
+# quickly when it wakes up. Drops first-connect time from ~3 min to ~30-45 s.
+# If WiFi performance degrades, dial back to 500/400 (80% duty cycle).
+esp32_ble_tracker:
+  scan_parameters:
+    active: true
+    interval: 320ms
+    window: 300ms
+
+globals:
+  - id: g_challenge
+    type: uint8_t[6]
+    initial_value: '{0, 0, 0, 0, 0, 0}'
+  - id: g_have_challenge
+    type: bool
+    initial_value: 'false'
+  - id: g_authed
+    type: bool
+    initial_value: 'false'
+  - id: g_init_sent
+    type: bool
+    initial_value: 'false'
+
+ble_client:
+  - mac_address: ${inkbird_mac}
+    id: inkbird
+    on_connect:
+      then:
+        - lambda: |-
+            id(g_authed) = false;
+            id(g_init_sent) = false;
+            id(g_have_challenge) = false;
+            ESP_LOGI("inkbird", "Connected, awaiting subscriptions to settle");
+        - delay: 2s
+        - lambda: 'ESP_LOGI("inkbird", "Requesting challenge: 01 FB");'
+        - ble_client.ble_write:
+            id: inkbird
+            service_uuid: ${svc_ff00}
+            characteristic_uuid: ${chr_ff02}
+            value: [0x01, 0xFB]
+    on_disconnect:
+      then:
+        - lambda: |-
+            id(g_authed) = false;
+            id(g_init_sent) = false;
+            id(g_have_challenge) = false;
+            ESP_LOGI("inkbird", "Disconnected");
+
+script:
+  - id: send_auth_response
+    then:
+      - lambda: |-
+          char hex[64];
+          int off = 0;
+          for (int i = 0; i < 6; i++) {
+            off += snprintf(hex + off, sizeof(hex) - off, "%02x ", id(g_challenge)[i]);
+          }
+          ESP_LOGI("inkbird", "Building auth response for challenge: %s", hex);
+      - ble_client.ble_write:
+          id: inkbird
+          service_uuid: ${svc_ff00}
+          characteristic_uuid: ${chr_ff02}
+          value: !lambda |-
+            uint8_t challenge[6];
+            for (int i = 0; i < 6; i++) challenge[i] = id(g_challenge)[i];
+            return inkbird_proto::build_fc_frame(challenge);
+      - lambda: 'ESP_LOGI("inkbird", "Auth response 08 FC sent");'
+
+  - id: send_init_after_auth
+    then:
+      - lambda: 'ESP_LOGI("inkbird", "Auth accepted, sending clock sync + init blob");'
+      - ble_client.ble_write:
+          id: inkbird
+          service_uuid: ${svc_ff00}
+          characteristic_uuid: ${chr_ff02}
+          value: !lambda 'return inkbird_proto::build_clock_sync();'
+      - delay: 200ms
+      # Init read blob — asks the device to report all stored settings back
+      # via FF02 NOTIFY. The handler below parses and publishes them to HA.
+      - ble_client.ble_write:
+          id: inkbird
+          service_uuid: ${svc_ff00}
+          characteristic_uuid: ${chr_ff02}
+          value: [
+            0x01, 0x04,            # read temp unit
+            0x02, 0x02, 0x01,      # read target probe 1
+            0x02, 0x02, 0x02,      # read target probe 2
+            0x01, 0x06,            # read brightness
+            0x02, 0x0A, 0xFF,      # read calibration (all probes)
+            0x01, 0x0C,            # read volume/mute
+            0x01, 0x11,            # read alarm config
+            0x01, 0x42,            # read wifi mode
+            0x01, 0x15,            # read device info (fw, wifi mac, probes)
+            0x01, 0x24,            # read pre-alarm
+            0x02, 0x26, 0x01,      # read cook timer probe 1
+            0x02, 0x26, 0x02,      # read cook timer probe 2
+            0x02, 0x37, 0x01,      # read base name
+            0x02, 0x37, 0x02,      # read probe 1 name
+            0x02, 0x37, 0x03,      # read probe 2 name
+            0x01, 0x41             # read auto-sleep
+          ]
+      - delay: 200ms
+      # Steady-state polls: temp/state/battery on every cycle
+      - ble_client.ble_write:
+          id: inkbird
+          service_uuid: ${svc_ff00}
+          characteristic_uuid: ${chr_ff02}
+          value: [0x02, 0xF1, 0x01, 0x02, 0xF1, 0x03, 0x02, 0xF1, 0x19]
+      - lambda: 'ESP_LOGI("inkbird", "Init complete, steady-state polls dispatched");'
+
+sensor:
+  # === FF01 telemetry — three parallel parsers, signed LE16 °C×10 → °F ===
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: black_tip_raw
+    internal: true
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_ff01}
+    notify: true
+    update_interval: never
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return !isnan(x);'
+            then:
+              - sensor.template.publish:
+                  id: black_tip
+                  state: !lambda 'return x;'
+    lambda: |-
+      if (x.size() < 2) return NAN;
+      int16_t raw = (int16_t)(x[0] | (x[1] << 8));
+      if (raw == 32766 || raw == 32767 || raw == (int16_t)0x8000) return NAN;
+      return (raw / 10.0f) * 9.0f / 5.0f + 32.0f;
+
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: black_ambient_raw
+    internal: true
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_ff01}
+    notify: true
+    update_interval: never
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return !isnan(x);'
+            then:
+              - sensor.template.publish:
+                  id: black_ambient
+                  state: !lambda 'return x;'
+    lambda: |-
+      if (x.size() < 4) return NAN;
+      int16_t raw = (int16_t)(x[2] | (x[3] << 8));
+      if (raw == 32766 || raw == 32767 || raw == (int16_t)0x8000) return NAN;
+      return (raw / 10.0f) * 9.0f / 5.0f + 32.0f;
+
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: white_meat_raw
+    internal: true
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_ff01}
+    notify: true
+    update_interval: never
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return !isnan(x);'
+            then:
+              - sensor.template.publish:
+                  id: white_meat
+                  state: !lambda 'return x;'
+    lambda: |-
+      if (x.size() < 7) return NAN;
+      int16_t raw = (int16_t)(x[5] | (x[6] << 8));
+      if (raw == 32766 || raw == 32767 || raw == (int16_t)0x8000) return NAN;
+      return (raw / 10.0f) * 9.0f / 5.0f + 32.0f;
+
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: frame_counter
+    name: "Frame Counter"
+    device_id: meat_thermo_dev
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    icon: mdi:counter
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_ff01}
+    notify: true
+    update_interval: never
+    filters:
+      - filter_out: nan
+    lambda: |-
+      if (x.size() < 9) return NAN;
+      return (float)x[8];
+
+  # === FF02 handler: handshake state machine + setting-report parser ===
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: ff02_handler
+    internal: true
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_ff02}
+    notify: true
+    update_interval: never
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(g_have_challenge);'
+            then:
+              - lambda: 'id(g_have_challenge) = false;'
+              - delay: 100ms
+              - script.execute: send_auth_response
+        - if:
+            condition:
+              lambda: 'return id(g_authed) && !id(g_init_sent);'
+            then:
+              - lambda: 'id(g_init_sent) = true;'
+              - script.execute: send_init_after_auth
+    lambda: |-
+      char hex[200];
+      int hoff = 0;
+      size_t hn = x.size() > 60 ? 60 : x.size();
+      for (size_t k = 0; k < hn; k++) {
+        hoff += snprintf(hex + hoff, sizeof(hex) - hoff, "%02x ", x[k]);
+      }
+      ESP_LOGD("inkbird", "FF02 RX (%d bytes): %s", (int)x.size(), hex);
+
+      // Frame-by-frame parse: <LEN><TYPE><PAYLOAD>, possibly concatenated.
+      size_t i = 0;
+      while (i + 1 < x.size()) {
+        uint8_t len = x[i];
+        if (len < 1 || i + 1 + len > x.size()) break;
+        uint8_t type = x[i + 1];
+        const uint8_t *p = &x[i + 2];
+        uint8_t plen = len - 1;
+
+        switch (type) {
+          case 0xFB:  // Challenge <LEN=7><FB><6>
+            if (plen == 6) {
+              ESP_LOGI("inkbird", "Captured challenge");
+              for (int k = 0; k < 6; k++) id(g_challenge)[k] = p[k];
+              id(g_have_challenge) = true;
+            }
+            break;
+          case 0xFC:  // Auth ACK <LEN=2><FC><status>; 0x00 = accepted
+            if (plen >= 1) {
+              if (p[0] == 0x00) {
+                if (!id(g_authed)) {
+                  ESP_LOGI("inkbird", "AUTH ACCEPTED via FF02 ACK (02 fc 00)");
+                  id(g_authed) = true;
+                }
+              } else {
+                ESP_LOGW("inkbird", "Auth REJECTED, status=0x%02x", p[0]);
+              }
+            }
+            break;
+          case 0x04:  // Temp unit report
+            if (plen >= 1) ESP_LOGI("inkbird", "Device temp unit: %c", p[0]);
+            break;
+          case 0x02:  // Target temp report
+            if (plen >= 8) {
+              uint8_t mask = p[0];
+              uint16_t raw = (uint16_t)(p[2] | (p[3] << 8));
+              float target = raw / 10.0f;
+              ESP_LOGI("inkbird", "Target report mask=%02x: %.1f F (raw=%u, deg=%02x food=%02x)",
+                       mask, target, raw, p[6], p[7]);
+              if (mask == 0x01)      id(black_target).publish_state(target);
+              else if (mask == 0x02) id(white_target).publish_state(target);
+            }
+            break;
+          case 0x06:  // Brightness report
+            if (plen >= 1) {
+              uint8_t pct = p[0];
+              ESP_LOGI("inkbird", "Brightness report: %d%%", pct);
+              id(brightness).publish_state((float)pct);
+            }
+            break;
+          case 0x0C:  // Volume/mute report
+            if (plen >= 2) {
+              uint8_t marker = p[0];
+              uint8_t level  = p[1];
+              const char *vol = nullptr;
+              if (marker == 0x11) vol = "Mute";
+              else if (marker == 0x5A) {
+                if      (level == 0x01) vol = "Low";
+                else if (level == 0x02) vol = "Medium";
+                else if (level == 0x03) vol = "High";
+              }
+              if (vol) {
+                ESP_LOGI("inkbird", "Volume report: %s (marker=%02x level=%02x)", vol, marker, level);
+                id(volume).publish_state(vol);
+              } else {
+                ESP_LOGW("inkbird", "Volume unknown: marker=%02x level=%02x", marker, level);
+              }
+            }
+            break;
+          default:
+            // Other setting reports (0a/11/15/24/26/37/41/42) not parsed yet
+            break;
+        }
+        i += 1 + len;
+      }
+      return NAN;
+
+  # === FF03 parser: dock states + (secondary) auth-success signal ===
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: ff03_parser
+    internal: true
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_ff03}
+    notify: true
+    update_interval: never
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(g_authed) && !id(g_init_sent);'
+            then:
+              - lambda: 'id(g_init_sent) = true;'
+              - script.execute: send_init_after_auth
+    lambda: |-
+      char hex[160];
+      int off = 0;
+      size_t n = x.size() > 50 ? 50 : x.size();
+      for (size_t i = 0; i < n; i++) {
+        off += snprintf(hex + off, sizeof(hex) - off, "%02x ", x[i]);
+      }
+      ESP_LOGD("inkbird", "FF03 RX (%d bytes): %s", (int)x.size(), hex);
+      // Bytes 0 and 2 = dock state (0x03 = docked) for the two probes
+      if (x.size() >= 3) {
+        bool black_docked = (x[0] == 0x03);
+        bool white_docked = (x[2] == 0x03);
+        id(black_in_use).publish_state(!black_docked);
+        id(white_in_use).publish_state(!white_docked);
+        if (black_docked) {
+          id(black_tip).publish_state(NAN);
+          id(black_ambient).publish_state(NAN);
+        }
+        if (white_docked) {
+          id(white_meat).publish_state(NAN);
+        }
+      }
+      // Byte 40 (verify) — only present in full-size FF03 packets; our
+      // INT-12-BW only sends 7-byte FF03, so this rarely fires. Kept as
+      // belt-and-suspenders for other models in the family.
+      if (x.size() > 40) {
+        bool verify = (x[40] != 0);
+        if (verify && !id(g_authed)) {
+          ESP_LOGI("inkbird", "AUTH ACCEPTED via FF03 byte 40 = %d", x[40]);
+          id(g_authed) = true;
+        }
+      }
+      return NAN;
+
+  # === FF04, FF05, FF06: alarm channels — subscribed but not parsed ===
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: ff04_subscriber
+    internal: true
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_ff04}
+    notify: true
+    update_interval: never
+    lambda: 'return NAN;'
+
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: ff05_subscriber
+    internal: true
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_ff05}
+    notify: true
+    update_interval: never
+    lambda: 'return NAN;'
+
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: ff06_subscriber
+    internal: true
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_ff06}
+    notify: true
+    update_interval: never
+    lambda: 'return NAN;'
+
+  # === Battery (standard 0x2A19) ===
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: inkbird
+    id: base_battery
+    name: "Base Battery"
+    device_id: meat_thermo_dev
+    device_class: battery
+    state_class: measurement
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    icon: mdi:battery
+    service_uuid: ${svc_ff00}
+    characteristic_uuid: ${chr_battery}
+    notify: true
+    update_interval: never
+    filters:
+      - filter_out: nan
+    lambda: |-
+      if (x.size() < 1) return NAN;
+      uint8_t v = x[0];
+      if (v == 0x7F) return NAN;
+      if (v > 100) v = 100;
+      return (float)v;
+
+  # === User-facing template sensors (last-value retention through dock) ===
+  - platform: template
+    name: "Black Tip"
+    id: black_tip
+    device_id: meat_thermo_dev
+    device_class: temperature
+    state_class: measurement
+    unit_of_measurement: "°F"
+    accuracy_decimals: 1
+    icon: mdi:thermometer-probe
+    update_interval: never
+
+  - platform: template
+    name: "Black Ambient"
+    id: black_ambient
+    device_id: meat_thermo_dev
+    device_class: temperature
+    state_class: measurement
+    unit_of_measurement: "°F"
+    accuracy_decimals: 1
+    icon: mdi:thermometer-lines
+    update_interval: never
+
+  - platform: template
+    name: "White Meat"
+    id: white_meat
+    device_id: meat_thermo_dev
+    device_class: temperature
+    state_class: measurement
+    unit_of_measurement: "°F"
+    accuracy_decimals: 1
+    icon: mdi:thermometer
+    update_interval: never
+
+binary_sensor:
+  - platform: template
+    name: "Black In Use"
+    id: black_in_use
+    device_id: meat_thermo_dev
+    icon: mdi:thermometer-probe
+
+  - platform: template
+    name: "White In Use"
+    id: white_in_use
+    device_id: meat_thermo_dev
+    icon: mdi:thermometer-probe
+
+  - platform: template
+    name: "Auth Accepted"
+    id: auth_accepted
+    device_id: meat_thermo_dev
+    entity_category: diagnostic
+    icon: mdi:shield-check
+    lambda: 'return id(g_authed);'
+
+number:
+  - platform: template
+    name: "Black Target"
+    id: black_target
+    device_id: meat_thermo_dev
+    min_value: 32
+    max_value: 205
+    step: 1
+    unit_of_measurement: "°F"
+    icon: mdi:thermometer-alert
+    optimistic: true
+    set_action:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(g_authed);'
+            then:
+              - ble_client.ble_write:
+                  id: inkbird
+                  service_uuid: ${svc_ff00}
+                  characteristic_uuid: ${chr_ff02}
+                  value: !lambda |-
+                    uint16_t raw = (uint16_t)((int)x * 10);
+                    return std::vector<uint8_t>{
+                      0x09, 0x01, 0x01, 0x10,
+                      (uint8_t)(raw & 0xFF), (uint8_t)((raw >> 8) & 0xFF),
+                      0x00, 0x00, 0x0A, 0x02, 0x06, 0x23, 0x01,
+                      0x00, 0x00, 0x00, 0x00
+                    };
+              - lambda: 'ESP_LOGI("inkbird", "Set BLACK target to %d F", (int)x);'
+            else:
+              - lambda: 'ESP_LOGW("inkbird", "BLACK target write ignored, not authed");'
+
+  - platform: template
+    name: "White Target"
+    id: white_target
+    device_id: meat_thermo_dev
+    min_value: 32
+    max_value: 205
+    step: 1
+    unit_of_measurement: "°F"
+    icon: mdi:thermometer-alert
+    optimistic: true
+    set_action:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(g_authed);'
+            then:
+              - ble_client.ble_write:
+                  id: inkbird
+                  service_uuid: ${svc_ff00}
+                  characteristic_uuid: ${chr_ff02}
+                  value: !lambda |-
+                    uint16_t raw = (uint16_t)((int)x * 10);
+                    return std::vector<uint8_t>{
+                      0x09, 0x01, 0x02, 0x10,
+                      (uint8_t)(raw & 0xFF), (uint8_t)((raw >> 8) & 0xFF),
+                      0x00, 0x00, 0x0A, 0x03, 0x06, 0x23, 0x02,
+                      0x00, 0x00, 0x00, 0x00
+                    };
+              - lambda: 'ESP_LOGI("inkbird", "Set WHITE target to %d F", (int)x);'
+            else:
+              - lambda: 'ESP_LOGW("inkbird", "WHITE target write ignored, not authed");'
+
+  - platform: template
+    name: "Brightness"
+    id: brightness
+    device_id: meat_thermo_dev
+    min_value: 0
+    max_value: 100
+    step: 1
+    unit_of_measurement: "%"
+    icon: mdi:brightness-6
+    optimistic: true
+    initial_value: 50
+    set_action:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(g_authed);'
+            then:
+              - ble_client.ble_write:
+                  id: inkbird
+                  service_uuid: ${svc_ff00}
+                  characteristic_uuid: ${chr_ff02}
+                  value: !lambda |-
+                    uint8_t pct = (uint8_t)((int)x);
+                    return std::vector<uint8_t>{0x02, 0x05, pct};
+              - lambda: 'ESP_LOGI("inkbird", "Set brightness to %d%%", (int)x);'
+            else:
+              - lambda: 'ESP_LOGW("inkbird", "Brightness write ignored, not authed");'
+
+select:
+  - platform: template
+    name: "Volume"
+    id: volume
+    device_id: meat_thermo_dev
+    optimistic: true
+    icon: mdi:volume-medium
+    options:
+      - "Mute"
+      - "Low"
+      - "Medium"
+      - "High"
+    initial_option: "Medium"
+    set_action:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(g_authed);'
+            then:
+              - ble_client.ble_write:
+                  id: inkbird
+                  service_uuid: ${svc_ff00}
+                  characteristic_uuid: ${chr_ff02}
+                  value: !lambda |-
+                    if (x == "Mute")   return std::vector<uint8_t>{0x03, 0x0B, 0x11, 0x01};
+                    if (x == "Low")    return std::vector<uint8_t>{0x03, 0x0B, 0x5A, 0x01};
+                    if (x == "Medium") return std::vector<uint8_t>{0x03, 0x0B, 0x5A, 0x02};
+                    if (x == "High")   return std::vector<uint8_t>{0x03, 0x0B, 0x5A, 0x03};
+                    return std::vector<uint8_t>{};
+              - lambda: 'ESP_LOGI("inkbird", "Volume to %s", x.c_str());'
+            else:
+              - lambda: 'ESP_LOGW("inkbird", "Volume write ignored, not authed");'
+
+text:
+  - platform: template
+    name: "Write FF02 (hex)"
+    id: write_ff02_hex
+    device_id: meat_thermo_dev
+    entity_category: diagnostic
+    mode: text
+    min_length: 0
+    max_length: 100
+    optimistic: true
+    set_action:
+      then:
+        - ble_client.ble_write:
+            id: inkbird
+            service_uuid: ${svc_ff00}
+            characteristic_uuid: ${chr_ff02}
+            value: !lambda |-
+              std::vector<uint8_t> v;
+              auto hv = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+              };
+              int hi = -1;
+              for (char c : x) {
+                if (c == ' ' || c == ':' || c == '-') continue;
+                int n = hv(c);
+                if (n < 0) continue;
+                if (hi < 0) { hi = n; }
+                else { v.push_back((uint8_t)((hi << 4) | n)); hi = -1; }
+              }
+              return v;
+        - lambda: 'ESP_LOGI("inkbird", "FF02 hex write: %d chars", (int)x.length());'
+
+button:
+  - platform: template
+    name: "Reconnect"
+    id: force_reconnect
+    device_id: meat_thermo_dev
+    icon: mdi:bluetooth-connect
+    entity_category: diagnostic
+    on_press:
+      then:
+        - lambda: |-
+            ESP_LOGI("inkbird", "Force reconnect requested via HA");
+            id(g_authed) = false;
+            id(g_init_sent) = false;
+            id(g_have_challenge) = false;
+        - ble_client.disconnect:
+            id: inkbird
+
+  - platform: restart
+    name: "Restart Bridge"
+    device_id: meat_thermo_dev
+    entity_category: diagnostic
+    icon: mdi:restart
